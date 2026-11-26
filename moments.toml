@@ -1,0 +1,122 @@
+# Podcast moments behind each rule. Source of RULES.md (tools/moments.py renders it).
+#
+# Every quote is short (25 words at most), word for word, and links to the second it
+# starts. `episode` is the file name in https://github.com/aakashg/growth-podcast-transcripts
+# so anyone can check it: python3 tools/moments.py verify --clone <your clone>.
+#
+# Guests describe these practices in their own work. None of them reviewed or
+# endorses Hardline.
+
+[[moment]]
+rule = "pain"
+episode = "2026-05-14-ai-pms-guide-to-claude.md"
+speaker = "Pawel Huryn"
+at = "01:27:07"
+quote = "we hope that agents will follow our instructions, more or less"
+
+[[moment]]
+rule = "pain"
+episode = "2026-04-07-claude-code-team-os.md"
+speaker = "Hannah Stulberg"
+at = "00:55:12"
+quote = "Skills only have like a 70% or so like auto invoke rate"
+
+[[moment]]
+rule = "pain"
+episode = "2026-03-30-carl-vellotti-3.md"
+speaker = "Carl Vellotti"
+at = "00:43:35"
+quote = "auto invocation of skills is really finicky"
+
+[[moment]]
+rule = "R1"
+episode = "2024-10-01-make-more-of-your-product-launches.md"
+speaker = "Itamar Gilad"
+at = "00:41:04"
+quote = "They explained the goals and the non-goals."
+
+[[moment]]
+rule = "R1"
+episode = "2026-09-14-together-ai-product-team.md"
+speaker = "Pavneet Singh Ahluwalia"
+at = "00:32:02"
+quote = "goals and non-goals. This is important for scope creep"
+
+[[moment]]
+rule = "R2"
+episode = "2024-10-15-how-to-crush-your-growth-role-with.md"
+speaker = "Hila Qu"
+at = "00:08:33"
+quote = "Building growth models start from you want to define success."
+
+[[moment]]
+rule = "R2"
+episode = "2026-03-20-ankur-goyal-podcast.md"
+speaker = "Ankur Goyal"
+at = "00:06:50"
+quote = "a spec that is meant to communicate how you should build something and what maybe the success criteria are for the product working"
+
+[[moment]]
+rule = "R2"
+episode = "2026-06-24-company-os-jz.md"
+speaker = "Jiaona Zhang"
+at = "01:04:18"
+quote = "what success looks like and therefore you actually know you've hit your target"
+
+[[moment]]
+rule = "R2"
+episode = "2026-06-03-codex-pm.md"
+speaker = "Aakash Gupta"
+role = "host"
+at = "00:15:18"
+quote = "what your success metrics and your guardrails are"
+
+[[moment]]
+rule = "R3"
+episode = "2026-03-20-ankur-goyal-podcast.md"
+speaker = "Ankur Goyal"
+at = "00:07:49"
+quote = "the modern PRD is an eval"
+
+[[moment]]
+rule = "R3"
+episode = "2025-08-24-jake-brill-podcast.md"
+speaker = "Jake Brill"
+at = "00:24:23"
+quote = "complementary to the PRD or spec"
+
+[[moment]]
+rule = "R3"
+episode = "2025-06-15-aman-khan-podcast.md"
+speaker = "Aman Khan"
+at = "01:47:00"
+quote = "what if evals were your requirements"
+
+[[moment]]
+rule = "R4"
+episode = "2024-09-24-build-a-snap-product-strategy-how.md"
+speaker = "Ed Biden"
+at = "01:11:10"
+quote = "You write your hypothesis of what is the answer"
+
+[[moment]]
+rule = "R4"
+episode = "2026-10-26-how-to-steal-your-way-to-a-hit-product.md"
+speaker = "Mark Pincus"
+at = "00:40:25"
+quote = "test our early assumptions. Before we commit to building the product."
+
+[[moment]]
+rule = "R4"
+episode = "2025-05-16-andy-carroll-podcast.md"
+speaker = "Andy Carroll"
+at = "00:56:27"
+quote = "I'm going to go out with a hypothesis"
+
+[[moment]]
+rule = "R5"
+episode = "2024-10-01-make-more-of-your-product-launches.md"
+speaker = "Itamar Gilad"
+at = "00:41:04"
+quote = "full of TBDs"
+note = "Gilad describes early PRDs full of TBDs while discovery is still going on. That supports allowing TBDs in a draft. Blocking them once a PRD is marked ready is my own design."
