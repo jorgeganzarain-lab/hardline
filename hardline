@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Hardline: PRD rules Claude Code can't talk its way around.
+
+One file, no dependencies (Python 3.11+, for tomllib).
+
+    hardline check PRD.md [...]   check one or more PRDs (exit 1 if any fails)
+    hardline test [-v]            every decoy must fail, every control must pass
+    hardline init [--shadow]      wire the hooks into .claude/settings.json
+    hardline hook pre             PreToolUse hook (Write|Edit), reads JSON on stdin
+    hardline hook stop            Stop hook (rule R6), reads JSON on stdin
+    hardline rules                list the rules
+
+Exit codes follow the Claude Code hooks contract: 2 blocks and sends stderr
+back to Claude; 0 lets the action through. 'check' uses 1 for "failed", the
+usual convention for CI.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent
+DEFAULT_PATHS = ["prd/**/*.md", "prds/**/*.md", "docs/prd/**/*.md", "**/*.prd.md", "**/PRD-*.md", "**/prd-*.md"]
+DEFAULT_READY = ["ready", "approved", "final"]
+DEFAULT_MAX_STOP_BLOCKS = 3
+
+
+# ── configuration ────────────────────────────────────────────────────────────
+
+@dataclass
+class Config:
+    paths: list[str] = field(default_factory=lambda: list(DEFAULT_PATHS))
+    mode: str = "enforce"                     # enforce | shadow
+    ready_statuses: list[str] = field(default_factory=lambda: list(DEFAULT_READY))
+    rules_dir: Path = HOME / "rules"
+    max_stop_blocks: int = DEFAULT_MAX_STOP_BLOCKS
+
+
+def load_config(root: Path) -> Config:
+    """Project settings live in <root>/.hardline.toml; env vars win over the file."""
+    cfg = Config()
+    f = root / ".hardline.toml"
+    if f.is_file():
+        data = tomllib.loads(f.read_text(encoding="utf-8"))
+        cfg.paths = data.get("paths", cfg.paths)
+        cfg.mode = data.get("mode", cfg.mode)
+        cfg.ready_statuses = [s.lower() for s in data.get("ready_statuses", cfg.ready_statuses)]
+        if "rules_dir" in data:
+            cfg.rules_dir = (root / data["rules_dir"]).resolve()
+        cfg.max_stop_blocks = int(data.get("max_stop_blocks", cfg.max_stop_blocks))
+    cfg.mode = os.environ.get("HARDLINE_MODE", cfg.mode)
+    if os.environ.get("HARDLINE_MAX_STOP_BLOCKS"):
+        cfg.max_stop_blocks = int(os.environ["HARDLINE_MAX_STOP_BLOCKS"])
+    return cfg
+
+
+# ── rules ────────────────────────────────────────────────────────────────────
+
+@dataclass
+class Rule:
+    id: str
+    title: str
+    applies: str
+    kind: str
+    message: str
+    fix: str
+    headings: list[str] = field(default_factory=list)
+    min_words: int = 3
+    require_regex: str | None = None
+    require_hint: str = ""
+    forbid_regex: str | None = None
+
+
+def load_rules(rules_dir: Path) -> list[Rule]:
+    rules = []
+    for f in sorted(rules_dir.glob("*.toml")):
+        r = Rule(**tomllib.loads(f.read_text(encoding="utf-8")))
+        # An unknown value must fail loudly: silently treating it as "always" or
+        # "never" would turn a typo into a rule that quietly changed meaning.
+        if r.applies not in {"always", "ai_feature", "ready"}:
+            raise SystemExit(f"hardline: {f.name}: applies = {r.applies!r} (use always, ai_feature or ready)")
+        if r.kind not in {"section", "forbid", "close"}:
+            raise SystemExit(f"hardline: {f.name}: kind = {r.kind!r} (use section, forbid or close)")
+        if r.kind == "section" and not r.headings:
+            raise SystemExit(f"hardline: {f.name}: a section rule needs headings")
+        if r.kind == "forbid" and not r.forbid_regex:
+            raise SystemExit(f"hardline: {f.name}: a forbid rule needs forbid_regex")
+        rules.append(r)
+    return rules
+
+
+# ── PRD parsing ──────────────────────────────────────────────────────────────
+
+@dataclass
+class Prd:
+    meta: dict[str, str]
+    status: str               # lower-case, "" if unknown (treated as draft)
+    ai_feature: bool
+    sections: list[tuple[str, int, str]]   # (normalised heading, level, body)
+
+
+def _frontmatter(text: str) -> tuple[dict[str, str], str]:
+    if not text.startswith("---"):
+        return {}, text
+    end = text.find("\n---", 3)
+    if end == -1:
+        return {}, text
+    meta = {}
+    for line in text[3:end].splitlines():
+        m = re.match(r"\s*([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$", line)
+        if m:
+            meta[m.group(1).lower()] = m.group(2).strip().strip("'\"")
+    return meta, text[end + 4:]
+
+
+def _norm_heading(h: str) -> str:
+    h = h.lower().replace("-", " ").replace("_", " ")
+    h = re.sub(r"[^a-z0-9' ]+", " ", h)          # emoji, numbering dots, colons
+    h = re.sub(r"^\s*\d+\s*", "", h)             # "3 non goals" -> "non goals"
+    return re.sub(r"\s+", " ", h).strip()
+
+
+def _strip_code(text: str) -> str:
+    return re.sub(r"```.*?```", "", text, flags=re.S)
+
+
+def parse_prd(text: str) -> Prd:
+    meta, body = _frontmatter(text)
+    status = meta.get("status", "").lower()
+    if not status:   # a "Status: Ready" line near the top also counts
+        for line in body.splitlines()[:30]:
+            m = re.match(r"^\W*status\W*[:|]\W*([A-Za-z][\w ]*?)\W*$", line, re.I)
+            if m:
+                status = m.group(1).strip().lower()
+                break
+    ai = meta.get("ai_feature", "").lower() in {"true", "yes", "1"} or \
+        meta.get("type", "").lower() in {"ai-feature", "ai feature", "ai"}
+
+    sections = []
+    lines = _strip_code(body).splitlines()
+    heads = [(i, len(m.group(1)), m.group(2)) for i, l in enumerate(lines)
+             if (m := re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", l))]
+    for n, (i, level, title) in enumerate(heads):
+        end = len(lines)
+        for j, lv, _ in heads[n + 1:]:
+            if lv <= level:
+                end = j
+                break
+        sections.append((_norm_heading(title), level, "\n".join(lines[i + 1:end])))
+    return Prd(meta, status, ai, sections)
+
+
+PLACEHOLDER = re.compile(r"(?i)\b(tbd|tbc|todo|n/?a|none|nothing|coming soon|to be (determined|decided|defined|confirmed))\b")
+
+
+def substantive_words(body: str) -> int:
+    """Words that are not markup, comments or placeholders."""
+    body = re.sub(r"<!--.*?-->", " ", body, flags=re.S)
+    body = re.sub(r"^#{1,6}\s+.*$", " ", body, flags=re.M)   # sub-headings alone don't count
+    body = PLACEHOLDER.sub(" ", body)
+    return len(re.findall(r"[A-Za-z0-9][\w%'.,/-]*", body))
+
+
+# ── checking ─────────────────────────────────────────────────────────────────
+
+@dataclass
+class Failure:
+    rule: Rule
+    detail: str
+
+    def line(self) -> str:
+        return f"{self.rule.id} {self.rule.title}: {self.rule.message} {self.detail}".rstrip()
+
+
+def rule_applies(rule: Rule, prd: Prd, cfg: Config) -> bool:
+    if rule.kind == "close":
+        return False
+    if rule.applies == "ai_feature":
+        return prd.ai_feature
+    if rule.applies == "ready":
+        return prd.status in cfg.ready_statuses
+    return True
+
+
+def check_text(text: str, rules: list[Rule], cfg: Config) -> list[Failure]:
+    prd = parse_prd(text)
+    fails = []
+    for r in rules:
+        if not rule_applies(r, prd, cfg):
+            continue
+        if r.kind == "section":
+            # A heading matches when one of the aliases appears in it as whole words
+            # ("Goals and non-goals" counts for R1; "Goals" alone does not).
+            hits = [b for h, _, b in prd.sections
+                    if any(re.search(rf"(^| ){re.escape(a)}( |$)", h) for a in r.headings)]
+            if not hits:
+                fails.append(Failure(r, ""))
+                continue
+            body = "\n".join(hits)
+            if substantive_words(body) < r.min_words:
+                fails.append(Failure(r, "(the section is there but empty or only a placeholder)"))
+            elif r.require_regex and not re.search(r.require_regex, PLACEHOLDER.sub(" ", body)):
+                fails.append(Failure(r, f"(the section is there but {r.require_hint})"))
+        elif r.kind == "forbid":
+            hits = [str(i) for i, l in enumerate(_strip_code(text).splitlines(), 1)
+                    if re.search(r.forbid_regex, l)]
+            if hits:
+                fails.append(Failure(r, f"(line {', '.join(hits[:5])}{'…' if len(hits) > 5 else ''})"))
+    return fails
+
+
+def block_message(path: str, fails: list[Failure]) -> str:
+    out = [f"BLOCKED by Hardline: {path}"]
+    for f in fails:
+        out.append(f"  {f.line()}")
+        out.append(f"    Fix: {f.rule.fix}")
+    return "\n".join(out)
+
+
+# ── path matching ────────────────────────────────────────────────────────────
+
+def _glob_re(pattern: str) -> re.Pattern:
+    """Minimal glob: '**/' = any number of folders (including none), '*' = no slash."""
+    i, out = 0, ""
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out += "(?:.*/)?"; i += 3
+        elif pattern.startswith("**", i):
+            out += ".*"; i += 2
+        elif pattern[i] == "*":
+            out += "[^/]*"; i += 1
+        elif pattern[i] == "?":
+            out += "[^/]"; i += 1
+        else:
+            out += re.escape(pattern[i]); i += 1
+    return re.compile(out + r"\Z")
+
+
+def _rel(path: Path, root: Path) -> str | None:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def is_prd(path: Path, root: Path, cfg: Config) -> bool:
+    rel = _rel(path, root)
+    return rel is not None and any(_glob_re(p).match(rel) for p in cfg.paths)
+
+
+# ── hooks ────────────────────────────────────────────────────────────────────
+
+def _state_dir(root: Path) -> Path:
+    d = root / ".hardline"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def _safe_id(s: str | None) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", s or "nosession")[:80]
+
+
+def _shadow_log(root: Path, event: str, path: str, fails: list[Failure]) -> None:
+    with open(_state_dir(root) / "shadow.log", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": event, "path": path, "would_block": [f.rule.id for f in fails]}) + "\n")
+
+
+def _after_edit(path: Path, tool: str, ti: dict) -> tuple[str | None, str]:
+    """Return (content before, content after) for a Write or Edit call.
+    The Edit payload only carries old_string/new_string, so the result is rebuilt."""
+    before = path.read_text(encoding="utf-8") if path.is_file() else None
+    if tool == "Write":
+        return before, ti.get("content", "")
+    text = before or ""
+    for e in ti.get("edits") or [ti]:          # 'edits' covers older MultiEdit payloads
+        old, new = e.get("old_string", ""), e.get("new_string", "")
+        if old and old in text:
+            text = text.replace(old, new) if e.get("replace_all") else text.replace(old, new, 1)
+    return before, text
+
+
+def _root(payload: dict) -> Path:
+    return Path(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd") or ".")
+
+
+def hook_pre(payload: dict) -> int:
+    root = _root(payload)
+    cfg = load_config(root)
+    tool = payload.get("tool_name", "")
+    ti = payload.get("tool_input") or {}
+    if tool not in {"Write", "Edit", "MultiEdit"} or not ti.get("file_path"):
+        return 0
+    path = Path(ti["file_path"])
+    if not path.is_absolute():
+        path = root / path
+    if not is_prd(path, root, cfg):
+        return 0
+    rules = load_rules(cfg.rules_dir)
+    before, after = _after_edit(path, tool, ti)
+    fails = check_text(after, rules, cfg)
+    # Block only what this write makes worse. A typo fix in a PRD that was already
+    # red must not be blocked for the old problems: the Stop hook (R6) still
+    # refuses to finish with them.
+    if before is not None:
+        old = {f.rule.id for f in check_text(before, rules, cfg)}
+        fails = [f for f in fails if f.rule.id not in old]
+
+    rel = _rel(path, root)
+    with open(_state_dir(root) / f"touched-{_safe_id(payload.get('session_id'))}", "a") as fh:
+        fh.write(rel + "\n")
+    if not fails:
+        return 0
+    if cfg.mode == "shadow":
+        _shadow_log(root, "pre", rel, fails)
+        return 0
+    print(block_message(rel, fails), file=sys.stderr)
+    return 2
+
+
+def _git_changed(root: Path) -> list[str]:
+    try:
+        out = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "-uall"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if out.returncode != 0:
+        return []
+    return [l[3:].split(" -> ")[-1].strip('"') for l in out.stdout.splitlines() if len(l) > 3]
+
+
+def hook_stop(payload: dict) -> int:
+    root = _root(payload)
+    cfg = load_config(root)
+    sid = _safe_id(payload.get("session_id"))
+    state = _state_dir(root)
+    touched_f = state / f"touched-{sid}"
+    touched = set(touched_f.read_text().split()) if touched_f.is_file() else set()
+    # PRDs written through Bash (cat >, sed -i) never pass through PreToolUse;
+    # git sees them anyway.
+    touched |= {p for p in _git_changed(root) if is_prd(root / p, root, cfg)}
+    rules = load_rules(cfg.rules_dir)
+    red = []
+    for rel in sorted(touched):
+        f = root / rel
+        if f.is_file():
+            fails = check_text(f.read_text(encoding="utf-8"), rules, cfg)
+            if fails:
+                red.append((rel, fails))
+    counter = state / f"stop-count-{sid}"
+    if not red:
+        counter.unlink(missing_ok=True)
+        return 0
+    if cfg.mode == "shadow":
+        for rel, fails in red:
+            _shadow_log(root, "stop", rel, fails)
+        return 0
+    n = int(counter.read_text() or 0) if counter.is_file() else 0
+    # Termination guard: a Stop hook that always blocks is an infinite loop.
+    if n >= cfg.max_stop_blocks:
+        counter.unlink(missing_ok=True)
+        print(f"Hardline R6: gave up after {n} blocks; {len(red)} PRD(s) still red. "
+              "Tell the user which rules are failing.", file=sys.stderr)
+        return 0
+    counter.write_text(str(n + 1))
+    close = next((r for r in rules if r.kind == "close"), None)
+    head = f"BLOCKED by Hardline {close.id}: {close.message}" if close else "BLOCKED by Hardline"
+    body = "\n".join(block_message(rel, fails) for rel, fails in red)
+    print(f"{head} (block {n + 1} of {cfg.max_stop_blocks})\n{body}", file=sys.stderr)
+    return 2
+
+
+# ── commands ─────────────────────────────────────────────────────────────────
+
+def cmd_check(files: list[str], as_json: bool) -> int:
+    cfg = load_config(Path.cwd())
+    rules = load_rules(cfg.rules_dir)
+    report = []
+    for name in files:
+        fails = check_text(Path(name).read_text(encoding="utf-8"), rules, cfg)
+        report.append({"file": name, "pass": not fails,
+                       "failures": [{"rule": f.rule.id, "message": f.line(), "fix": f.rule.fix} for f in fails]})
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        for r in report:
+            print(f"{'PASS' if r['pass'] else 'FAIL'}  {r['file']}")
+            for f in r["failures"]:
+                print(f"  {f['message']}\n    Fix: {f['fix']}")
+    return 0 if all(r["pass"] for r in report) else 1
+
+
+def cmd_rules() -> int:
+    for r in load_rules(load_config(Path.cwd()).rules_dir):
+        print(f"{r.id}  {r.title:<36} applies: {r.applies}")
+    return 0
+
+
+def cmd_init(shadow: bool, root: Path | None = None) -> int:
+    root = (root or Path.cwd()).resolve()
+    me = Path(__file__).resolve()
+    # Inside the project (e.g. .claude/hardline/, committed for the whole team) the
+    # command is portable; outside it, it points at this install.
+    rel = _rel(me, root)
+    exe = f"\"$CLAUDE_PROJECT_DIR\"/{rel}" if rel else f"\"{me}\""
+    hooks = {
+        "PreToolUse": [{"matcher": "Write|Edit",
+                        "hooks": [{"type": "command", "command": f"python3 {exe} hook pre", "timeout": 30}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": f"python3 {exe} hook stop", "timeout": 30}]}],
+    }
+    settings = root / ".claude" / "settings.json"
+    if settings.exists():
+        # Never overwrite a settings file: it holds other people's hooks and permissions.
+        print(f"{settings} already exists, so I won't touch it. Merge this into its \"hooks\" key:\n")
+        print(json.dumps({"hooks": hooks}, indent=2))
+    else:
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text(json.dumps({"hooks": hooks}, indent=2) + "\n")
+        print(f"wrote {settings}")
+    cfgf = root / ".hardline.toml"
+    if not cfgf.exists():
+        mode = "shadow" if shadow else "enforce"
+        cfgf.write_text("# Hardline settings for this project\n"
+                        f'mode = "{mode}"   # shadow = log to .hardline/shadow.log, never block\n'
+                        f"paths = {json.dumps(DEFAULT_PATHS)}\n")
+        print(f"wrote {cfgf} (mode = {mode})")
+    print("Add .hardline/ to your .gitignore: it holds per-session state.")
+    return 0
+
+
+# ── self-test ────────────────────────────────────────────────────────────────
+
+def cmd_test(verbose: bool) -> int:
+    cfg = Config()
+    rules = load_rules(cfg.rules_dir)
+    ok = True
+    red_by_rule = {r.id: 0 for r in rules}
+
+    print("Decoys (each must fail on exactly the rule it targets):")
+    for f in sorted((HOME / "tests" / "decoys").glob("*.md")):
+        text = f.read_text(encoding="utf-8")
+        target = _frontmatter(text)[0].get("hardline_expect", "?")
+        got = sorted({x.rule.id for x in check_text(text, rules, cfg)})
+        good = got == [target]
+        ok &= good
+        red_by_rule[target] = red_by_rule.get(target, 0) + good
+        print(f"  {'red  ' if good else 'WRONG'} {f.name:<44} expects {target}, got {', '.join(got) or 'green'}")
+
+    print("Controls (each must pass every rule):")
+    n_controls = 0
+    for f in sorted((HOME / "tests" / "controls").glob("*.md")):
+        got = [x.rule.id for x in check_text(f.read_text(encoding="utf-8"), rules, cfg)]
+        ok &= not got
+        n_controls += not got
+        print(f"  {'green' if not got else 'WRONG'} {f.name:<44} {'' if not got else 'failed ' + ', '.join(got)}")
+
+    print("Hooks (run the way Claude Code runs them: JSON on stdin, exit code back):")
+    hook_red, hook_green, hook_ok, r6_red = _hook_tests(verbose)
+    ok &= hook_ok
+    red_by_rule["R6"] = red_by_rule.get("R6", 0) + r6_red
+
+    print("init (must never overwrite a settings file it didn't create):")
+    ok &= _init_tests()
+
+    missing = [r.id for r in rules if red_by_rule.get(r.id, 0) == 0]
+    if missing:
+        ok = False
+        print(f"  WRONG no decoy proves these rules can go red: {', '.join(missing)}")
+    proven = sum(1 for r in rules if red_by_rule.get(r.id, 0) > 0)
+    n_decoys = sum(red_by_rule.values()) - r6_red
+    print(f"\n{len(rules)} rules, {proven} proven able to go red. "
+          f"Documents: {n_decoys} decoys red, {n_controls} controls green. "
+          f"Hooks: {hook_red} red, {hook_green} green.")
+    print("PASS" if ok else "FAIL: a check that can't go red isn't checking anything.")
+    return 0 if ok else 1
+
+
+def _init_tests() -> bool:
+    import contextlib, io
+    ok = True
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_init(shadow=True, root=root)
+        s = json.loads((root / ".claude" / "settings.json").read_text())
+        good = "PreToolUse" in s["hooks"] and "Stop" in s["hooks"] and \
+            'mode = "shadow"' in (root / ".hardline.toml").read_text()
+        ok &= good
+        print(f"  {'green' if good else 'WRONG'} {'Fresh project -> writes both hooks and a shadow-mode config':<60}")
+
+        existing = '{"permissions": {"allow": ["Bash(npm test)"]}}\n'
+        (root / ".claude" / "settings.json").write_text(existing)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_init(shadow=False, root=root)
+        good = (root / ".claude" / "settings.json").read_text() == existing
+        ok &= good
+        print(f"  {'green' if good else 'WRONG'} {'Existing settings.json -> left byte for byte as it was':<60}")
+    return ok
+
+
+def _run_hook(kind: str, payload: dict, env: dict) -> tuple[int, str]:
+    p = subprocess.run([sys.executable, str(Path(__file__).resolve()), "hook", kind],
+                       input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+    return p.returncode, p.stderr
+
+
+def _hook_tests(verbose: bool) -> tuple[int, int, bool, int]:
+    decoy = (HOME / "tests" / "decoys" / "r3-ai-feature-without-evals.md").read_text(encoding="utf-8")
+    control = (HOME / "tests" / "controls" / "ai-feature-complete.md").read_text(encoding="utf-8")
+    counts = {"red": 0, "green": 0, "ok": True, "r6": 0}
+
+    def case(desc, want, kind, payload, env):
+        rc, err = _run_hook(kind, payload, env)
+        good = rc == want
+        counts["ok"] &= good
+        if good:
+            counts["red" if want == 2 else "green"] += 1
+            counts["r6"] += (kind == "stop" and want == 2)
+        print(f"  {'red  ' if want == 2 else 'green'} {desc:<60} {'' if good else f'WRONG (exit {rc})'}")
+        if verbose and err:
+            print("        " + err.strip().replace("\n", "\n        "))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "prd").mkdir()
+        env = {**os.environ, "CLAUDE_PROJECT_DIR": str(root), "HARDLINE_MODE": "enforce"}
+        env.pop("HARDLINE_MAX_STOP_BLOCKS", None)
+        base = {"session_id": "t1", "cwd": str(root)}
+        target = str(root / "prd" / "summaries.md")
+
+        def w(content, p=target):
+            return {**base, "tool_name": "Write", "tool_input": {"file_path": p, "content": content}}
+
+        def e(old, new):
+            return {**base, "tool_name": "Edit",
+                    "tool_input": {"file_path": target, "old_string": old, "new_string": new}}
+
+        case("Write a PRD with no evals section -> blocked", 2, "pre", w(decoy), env)
+        case("Write a complete PRD -> allowed", 0, "pre", w(control), env)
+        case("Write the same bad text outside prd/ -> ignored", 0, "pre", w(decoy, str(root / "notes.md")), env)
+
+        Path(target).write_text(control, encoding="utf-8")
+        evals = control[control.index("## Evals"):control.index("## Assumptions")]
+        case("Edit that deletes the Evals section -> blocked", 2, "pre", e(evals, ""), env)
+        Path(target).write_text(decoy, encoding="utf-8")
+        case("Typo fix in a PRD that was already red -> allowed", 0, "pre", e("summaries", "summary"), env)
+
+        Path(target).write_text(control, encoding="utf-8")   # green again, so the bad Write is a regression
+        case("Shadow mode: the bad Write -> allowed", 0, "pre", w(decoy), {**env, "HARDLINE_MODE": "shadow"})
+        Path(target).write_text(decoy, encoding="utf-8")     # what the shadow Write would have left on disk
+        log = root / ".hardline" / "shadow.log"
+        logged = log.is_file() and '"R3"' in log.read_text()
+        counts["ok"] &= logged
+        print(f"  {'green' if logged else 'WRONG'} {'...and it wrote the would-block to .hardline/shadow.log':<60}")
+
+        # R6: the Stop hook and its counter. The red PRD is still on disk.
+        stop = {**base, "hook_event_name": "Stop", "stop_hook_active": False}
+        again = {**stop, "stop_hook_active": True}
+        case("Stop with a touched PRD still red -> blocked (1 of 3)", 2, "stop", stop, env)
+        case("Stop again -> blocked (2 of 3)", 2, "stop", again, env)
+        case("Stop again -> blocked (3 of 3)", 2, "stop", again, env)
+        case("Stop a 4th time -> lets go (no infinite loop)", 0, "stop", again, env)
+        Path(target).write_text(control, encoding="utf-8")
+        case("Stop once the PRD is green -> allowed", 0, "stop", stop, env)
+        case("Stop in a session that touched no PRD -> allowed", 0, "stop", {**stop, "session_id": "other"}, env)
+
+        # A PRD written through Bash never reaches PreToolUse; git still sees it.
+        if subprocess.run(["git", "init", "-q", str(root)], capture_output=True).returncode == 0:
+            (root / "prd" / "from-bash.md").write_text(decoy, encoding="utf-8")
+            case("Stop after a red PRD was written via Bash -> blocked", 2, "stop", {**stop, "session_id": "bash"}, env)
+    return counts["red"], counts["green"], counts["ok"], counts["r6"]
+
+
+# ── entry point ──────────────────────────────────────────────────────────────
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in {"-h", "--help", "help"}:
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "check":
+        files = [a for a in rest if not a.startswith("--")]
+        if not files:
+            print("usage: hardline check PRD.md [...] [--json]", file=sys.stderr)
+            return 2
+        return cmd_check(files, "--json" in rest)
+    if cmd == "test":
+        return cmd_test("-v" in rest or "--verbose" in rest)
+    if cmd == "init":
+        return cmd_init("--shadow" in rest)
+    if cmd == "rules":
+        return cmd_rules()
+    if cmd == "hook" and rest and rest[0] in {"pre", "stop"}:
+        try:
+            payload = json.loads(sys.stdin.read() or "{}")
+        except json.JSONDecodeError:
+            return 0      # never block on input we can't read
+        return hook_pre(payload) if rest[0] == "pre" else hook_stop(payload)
+    print(f"unknown command: {' '.join(argv)}\n{__doc__}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,7 @@
+id = "R5"
+title = "No TBD once a PRD is marked ready"
+applies = "ready"           # status: ready | approved | final (drafts may keep TBDs)
+kind = "forbid"
+forbid_regex = "(?i)\\bTBD\\b|\\bTBC\\b|\\bto be (determined|decided|defined|confirmed)\\b"
+message = "TBD in a PRD marked ready."
+fix = "Resolve each TBD, or set 'status: draft' until it is resolved."

@@ -1,0 +1,8 @@
+id = "R1"
+title = "Non-goals"
+applies = "always"          # always | ai_feature | ready
+kind = "section"
+headings = ["non goals", "nongoals", "out of scope", "not in scope", "not doing", "what we will not do", "what we won't do"]
+min_words = 3
+message = "PRD has no non-goals section (or it is empty)."
+fix = "Add a '## Non-goals' section with at least one thing this release will not do."

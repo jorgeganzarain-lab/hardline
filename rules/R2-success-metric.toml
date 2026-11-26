@@ -1,0 +1,11 @@
+id = "R2"
+title = "Success metric"
+applies = "always"
+kind = "section"
+headings = ["success metric", "success metrics", "success criteria", "metrics", "how we measure success", "measuring success", "kpi", "kpis"]
+min_words = 3
+# The section must contain at least one number: a baseline, a target or a threshold.
+require_regex = "\\d"
+require_hint = "it has no number (baseline, target or threshold)"
+message = "PRD has no success metric with a target."
+fix = "Add a '## Success metric' section: the primary metric, its baseline and the target (for example 'weekly activation from 22% to 30% by Q2')."

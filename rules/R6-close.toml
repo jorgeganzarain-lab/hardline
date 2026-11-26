@@ -1,0 +1,6 @@
+id = "R6"
+title = "Don't finish with a red PRD"
+applies = "always"
+kind = "close"              # enforced by the Stop hook, not by 'hardline check'
+message = "A PRD you touched in this session still fails Hardline."
+fix = "Run 'hardline check' on it and fix what it reports before saying you're done."

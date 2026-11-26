@@ -1,0 +1,6 @@
+# Copy to the root of your project as .hardline.toml
+mode = "shadow"            # first week: log to .hardline/shadow.log, never block. Then "enforce".
+paths = ["prd/**/*.md", "docs/prd/**/*.md", "**/*.prd.md"]
+ready_statuses = ["ready", "approved", "final"]
+max_stop_blocks = 3        # the Stop hook gives up after this many blocks in a row
+# rules_dir = "hardline-rules"   # your own rules, same TOML format as rules/

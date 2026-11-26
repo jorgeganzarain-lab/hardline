@@ -1,0 +1,8 @@
+id = "R4"
+title = "Assumptions before building"
+applies = "always"
+kind = "section"
+headings = ["assumptions", "key assumptions", "riskiest assumptions", "hypotheses", "hypothesis", "bets"]
+min_words = 3
+message = "PRD has no list of assumptions or hypotheses."
+fix = "Add a '## Assumptions' section listing what must be true for this to work, and how you'll test the riskiest one."

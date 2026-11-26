@@ -1,0 +1,20 @@
+# .github/workflows/hardline.yml: check every PRD a pull request touches.
+name: hardline
+on:
+  pull_request:
+    paths: ["prd/**/*.md", "docs/prd/**/*.md", "**/*.prd.md"]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Get Hardline
+        run: git clone --depth 1 https://github.com/jorgeganzarain-lab/hardline /tmp/hardline
+      - name: Check changed PRDs
+        run: |
+          files=$(git diff --name-only --diff-filter=AM "origin/${{ github.base_ref }}..." -- 'prd/**/*.md' 'docs/prd/**/*.md' '*.prd.md')
+          if [ -z "$files" ]; then echo "No PRDs changed."; exit 0; fi
+          python3 /tmp/hardline/hardline check $files

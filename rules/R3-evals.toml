@@ -1,0 +1,8 @@
+id = "R3"
+title = "Evals for AI features"
+applies = "ai_feature"      # frontmatter ai_feature: true, or type: ai-feature
+kind = "section"
+headings = ["evals", "eval", "evaluation", "evaluations", "eval plan", "evaluation plan", "quality bar"]
+min_words = 3
+message = "AI feature PRD has no evals section."
+fix = "Add a '## Evals' section: what you'll measure, the pass bar, and the test set."
