@@ -20,11 +20,13 @@ can drop into a project.
 
 Guests on The Growth Podcast describe the same gap from their side:
 
-- Pawel Huryn, [01:27:07](https://www.youtube.com/watch?v=bITUsUsrxjM&t=5227s): "we hope that agents will follow our instructions, more or less"
-- Hannah Stulberg, [00:55:12](https://www.youtube.com/watch?v=0UArKLQ6bXA&t=3312s): "Skills only have like a 70% or so like auto invoke rate"
-- Carl Vellotti, [00:43:35](https://www.youtube.com/watch?v=Eqh2iwSl570&t=2615s): "auto invocation of skills is really finicky"
+- Pawel Huryn, [01:27:12](https://www.youtube.com/watch?v=bITUsUsrxjM&t=5232s): "we hope that agents will follow our instructions, more or less"
+- Hannah Stulberg, [00:55:17](https://www.youtube.com/watch?v=0UArKLQ6bXA&t=3317s): "Skills only have like a 70% or so like auto invoke rate"
+- Carl Vellotti, [00:44:07](https://www.youtube.com/watch?v=Eqh2iwSl570&t=2647s): "auto invocation of skills is really finicky"
 
-A hook runs whether or not the model remembers it. That's the whole idea.
+A hook runs whether or not the model remembers it, and there's no model inside the check either:
+it's one Python file with no dependencies and no API key, so the same PRD gets the same verdict
+every time.
 
 ## The rules
 
@@ -57,6 +59,9 @@ python3 .claude/hardline/hardline check path/to/your-prd.md
 
 `check` prints PASS or FAIL per file, with the fix for each failure, and exits 1 if anything
 fails. `--json` gives you the same report for scripts.
+
+To watch it work, `demo/run.sh` plays the hooks with no model involved, and `demo/live.sh` opens
+Claude Code in a throwaway project and asks for a PRD.
 
 ## Wire it into Claude Code
 

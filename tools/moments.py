@@ -54,13 +54,15 @@ def check(clone: Path, m: dict) -> str | None:
     speaker, _, body = at[0]
     if norm(m["quote"]) not in norm(body):
         return "quote not found word for word in that turn"
+    if not re.fullmatch(r"\d\d:\d\d:\d\d", m.get("clip", "")):
+        return "no clip (where the quote is heard in the video)"
     if speaker != m["speaker"]:
         return f"turn is labelled {speaker!r}, not {m['speaker']!r}"
     return None
 
 
-def link(meta: dict, at: str) -> str:
-    h, mi, s = (int(x) for x in at.split(":"))
+def link(meta: dict, clip: str) -> str:
+    h, mi, s = (int(x) for x in clip.split(":"))
     return f"{meta['youtube_url']}&t={h * 3600 + mi * 60 + s}s"
 
 
@@ -91,7 +93,7 @@ def cmd_render(clone: Path) -> int:
     out = ["# Rules and where they come from", "",
            "Each Hardline rule is a structure check, written in my own words. Below each one are moments",
            "from [The Growth Podcast with Aakash Gupta](https://www.news.aakashg.com) where guests describe",
-           "the practice in their own work. Every quote is word for word and links to the second it starts.",
+           "the practice in their own work. Every quote is word for word, and its link starts the video just before it.",
            "",
            "> Guests describe these practices; none reviewed or endorses Hardline. Where a rule goes",
            "> beyond what anyone said on the podcast, I say so.", ""]
@@ -105,7 +107,7 @@ def cmd_render(clone: Path) -> int:
         for m in ms:
             meta, _ = episode(clone, m["episode"])
             who = f"{m['speaker']} (host)" if m.get("role") == "host" else m["speaker"]
-            out.append(f"- {who}, {meta['date']}, [{m['at']}]({link(meta, m['at'])}): \"{m['quote']}\"")
+            out.append(f"- {who}, {meta['date']}, [{m['clip']}]({link(meta, m['clip'])}): \"{m['quote']}\"")
         notes = [m["note"] for m in ms if m.get("note")]
         guests = {m["speaker"] for m in ms if m.get("role") != "host"}
         out.append("")
