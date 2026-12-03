@@ -10,6 +10,8 @@ BLOCKED by Hardline: prd/call-summaries.md
     Fix: Add a '## Evals' section: what you'll measure, the pass bar, and the test set.
 ```
 
+![Claude Code writes a PRD, Hardline blocks it because the evals and assumptions are missing, and Claude adds them and saves it](demo/demo.gif)
+
 ## Why I built it
 
 I write a lot of my working rules into CLAUDE.md, and Claude follows them most of the time. Most
