@@ -148,7 +148,8 @@ for every rule you write. If you skip the decoy, `hardline test` fails, which is
 The rules are my own wording. The quotes in this README and in RULES.md come from
 [The Growth Podcast with Aakash Gupta](https://www.news.aakashg.com), from its public transcript
 archive at https://github.com/aakashg/growth-podcast-transcripts. Guests describe these practices
-in their own work; none of them reviewed or endorses Hardline. You can check every quote against
+in their own work; none of them reviewed or endorses Hardline. I listened to every quote on YouTube
+before publishing it, and you can check every quote against
 your own clone of the archive: `python3 tools/moments.py verify --clone <path>`.
 
 Code under the MIT license. Built by Jorge Ganzarain ([teklabia.com](https://teklabia.com)).
